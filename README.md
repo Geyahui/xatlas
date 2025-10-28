@@ -32,6 +32,10 @@ Integration into an existing build is simple, only `xatlas.cpp` and `xatlas.h` a
 Run `bin\premake.bat`. Open `build\vs2019\xatlas.sln`.
 
 Note: change the build configuration to "Release". The default - "Debug" - severely degrades performance.
+```
+cd /d bin
+premake5.exe --file=../premake5.lua vs2022
+```
 
 #### Linux
 

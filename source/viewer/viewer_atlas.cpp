@@ -443,6 +443,8 @@ static void atlasGenerateThread()
 				}
 				xatlas::UvMeshDecl meshDecl;
 				meshDecl.faceMaterialData = faceMaterials.data();
+				meshDecl.vertexPositionData = &v->pos;
+				meshDecl.vertexPositionStride = sizeof(ModelVertex);
 				meshDecl.vertexCount = object.numVertices;
 				meshDecl.vertexUvData = &v->texcoord;
 				meshDecl.vertexStride = sizeof(ModelVertex);

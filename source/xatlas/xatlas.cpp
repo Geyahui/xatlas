@@ -141,6 +141,7 @@ Copyright (c) 2012 Brandon Pelfrey
 #define XA_DEBUG_EXPORT_OBJ_CHARTS_AFTER_PARAMETERIZATION 0
 #define XA_DEBUG_EXPORT_OBJ_INVALID_PARAMETERIZATION 0
 #define XA_DEBUG_EXPORT_OBJ_RECOMPUTED_CHARTS 0
+#define XA_DEBUG_EXPORT_OBJ_UNIFILEMESH 1
 
 #define XA_DEBUG_EXPORT_OBJ (0 \
 	|| XA_DEBUG_EXPORT_OBJ_FACE_GROUPS \
@@ -150,7 +151,8 @@ Copyright (c) 2012 Brandon Pelfrey
 	|| XA_DEBUG_EXPORT_OBJ_TJUNCTION \
 	|| XA_DEBUG_EXPORT_OBJ_CHARTS_AFTER_PARAMETERIZATION \
 	|| XA_DEBUG_EXPORT_OBJ_INVALID_PARAMETERIZATION \
-	|| XA_DEBUG_EXPORT_OBJ_RECOMPUTED_CHARTS)
+	|| XA_DEBUG_EXPORT_OBJ_RECOMPUTED_CHARTS \
+	|| XA_DEBUG_EXPORT_OBJ_UNIFILEMESH)
 
 #ifdef _MSC_VER
 #define XA_FOPEN(_file, _filename, _mode) { if (fopen_s(&_file, _filename, _mode) != 0) _file = NULL; }
@@ -2409,6 +2411,10 @@ public:
 	uint32_t flags() const { return m_flags; }
 	uint32_t id() const { return m_id; }
 
+	void fixUV( uint32_t idx,Vector2 uv)
+	{
+		m_texcoords[idx] = uv;
+	}
 	void addVertex(const Vector3 &pos, const Vector3 &normal = Vector3(0.0f), const Vector2 &texcoord = Vector2(0.0f))
 	{
 		XA_DEBUG_ASSERT(isFinite(pos));
@@ -2618,10 +2624,20 @@ public:
 	void writeObjFace(FILE *file, uint32_t face, uint32_t offset = 0) const
 	{
 		fprintf(file, "f ");
+		static char buffer[32];
+		int len = 0;
 		for (uint32_t j = 0; j < 3; j++) {
 			const uint32_t index = m_indices[face * 3 + j] + 1 + offset; // 1-indexed
-			fprintf(file, "%d/%d/%d%c", index, index, index, j == 2 ? '\n' : ' ');
+			//fprintf(file, "%d/%d/%d%c", index, index, index, j == 2 ? '\n' : ' ');
+			len += sprintf(buffer + len,"%d/%d", index, index);
+			if (m_flags & MeshFlags::HasNormals) {
+				len += sprintf(buffer + len, "%d", index);
+			}
+			len += sprintf(buffer + len, " ");
 		}
+		len += sprintf(buffer + len, "\n");
+		
+		fprintf(file, buffer);
 	}
 
 	void writeObjBoundaryEges(FILE *file) const
@@ -8996,6 +9012,12 @@ static internal::Vector3 DecodePosition(const MeshDecl &meshDecl, uint32_t index
 	XA_DEBUG_ASSERT(meshDecl.vertexPositionStride > 0);
 	return *((const internal::Vector3 *)&((const uint8_t *)meshDecl.vertexPositionData)[meshDecl.vertexPositionStride * index]);
 }
+static internal::Vector3 DecodePosition(const UvMeshDecl& meshDecl, uint32_t index)
+{
+	XA_DEBUG_ASSERT(meshDecl.vertexPositionData);
+	XA_DEBUG_ASSERT(meshDecl.vertexPositionStride > 0);
+	return *((const internal::Vector3*)&((const uint8_t*)meshDecl.vertexPositionData)[meshDecl.vertexPositionStride * index]);
+}
 
 static internal::Vector3 DecodeNormal(const MeshDecl &meshDecl, uint32_t index)
 {
@@ -9017,6 +9039,174 @@ static uint32_t DecodeIndex(IndexFormat format, const void *indexData, int32_t o
 	if (format == IndexFormat::UInt16)
 		return uint16_t((int32_t)((const uint16_t *)indexData)[i] + offset);
 	return uint32_t((int32_t)((const uint32_t *)indexData)[i] + offset);
+}
+
+AddMeshError BuildMesh(const MeshDecl& meshDecl, internal::Mesh* mesh, MeshPolygonMapping* meshPolygonMapping)
+{
+	const bool hasIndices = meshDecl.indexCount > 0;
+	const uint32_t indexCount = hasIndices ? meshDecl.indexCount : meshDecl.vertexCount;
+	uint32_t faceCount = indexCount / 3;
+
+	uint32_t meshFlags = internal::MeshFlags::HasIgnoredFaces;
+	if (meshDecl.vertexNormalData)
+		meshFlags |= internal::MeshFlags::HasNormals;
+	if (meshDecl.faceMaterialData)
+		meshFlags |= internal::MeshFlags::HasMaterials;
+	for (uint32_t i = 0; i < meshDecl.vertexCount; i++) {
+		internal::Vector3 normal(0.0f);
+		internal::Vector2 texcoord(0.0f);
+		if (meshDecl.vertexNormalData)
+			normal = DecodeNormal(meshDecl, i);
+		if (meshDecl.vertexUvData)
+			texcoord = DecodeUv(meshDecl, i);
+		mesh->addVertex(DecodePosition(meshDecl, i), normal, texcoord);
+	}
+	if (meshDecl.faceVertexCount) {
+		meshPolygonMapping = XA_NEW(internal::MemTag::Default, MeshPolygonMapping);
+		// Copy MeshDecl::faceVertexCount so it can be used later when building output meshes.
+		meshPolygonMapping->faceVertexCount.copyFrom(meshDecl.faceVertexCount, meshDecl.faceCount);
+		// There should be at least as many triangles as polygons.
+		meshPolygonMapping->triangleToPolygonMap.reserve(meshDecl.faceCount);
+		meshPolygonMapping->triangleToPolygonIndicesMap.reserve(meshDecl.indexCount);
+	}
+	const uint32_t kMaxWarnings = 50;
+	uint32_t warningCount = 0;
+	internal::Array<uint32_t> triIndices;
+	internal::Triangulator triangulator;
+	for (uint32_t face = 0; face < faceCount; face++) {
+		// Decode face indices.
+		const uint32_t faceVertexCount = meshDecl.faceVertexCount ? (uint32_t)meshDecl.faceVertexCount[face] : 3;
+		uint32_t polygon[UINT8_MAX];
+		for (uint32_t i = 0; i < faceVertexCount; i++) {
+			if (hasIndices) {
+				polygon[i] = DecodeIndex(meshDecl.indexFormat, meshDecl.indexData, meshDecl.indexOffset, face * faceVertexCount + i);
+				// Check if any index is out of range.
+				if (polygon[i] >= meshDecl.vertexCount) {
+					mesh->~Mesh();
+					XA_FREE(mesh);
+					return AddMeshError::IndexOutOfRange;
+				}
+			}
+			else {
+				polygon[i] = face * faceVertexCount + i;
+			}
+		}
+		// Ignore faces with degenerate or zero length edges.
+		bool ignore = false;
+		for (uint32_t i = 0; i < faceVertexCount; i++) {
+			const uint32_t index1 = polygon[i];
+			const uint32_t index2 = polygon[(i + 1) % 3];
+			if (index1 == index2) {
+				ignore = true;
+				if (++warningCount <= kMaxWarnings)
+					XA_PRINT("   Degenerate edge: index %d, index %d\n", index1, index2);
+				break;
+			}
+			const internal::Vector3& pos1 = mesh->position(index1);
+			const internal::Vector3& pos2 = mesh->position(index2);
+			if (internal::length(pos2 - pos1) <= 0.0f) {
+				ignore = true;
+				if (++warningCount <= kMaxWarnings)
+					XA_PRINT("   Zero length edge: index %d position (%g %g %g), index %d position (%g %g %g)\n", index1, pos1.x, pos1.y, pos1.z, index2, pos2.x, pos2.y, pos2.z);
+				break;
+			}
+		}
+		// Ignore faces with any nan vertex attributes.
+		if (!ignore) {
+			for (uint32_t i = 0; i < faceVertexCount; i++) {
+				const internal::Vector3& pos = mesh->position(polygon[i]);
+				if (internal::isNan(pos.x) || internal::isNan(pos.y) || internal::isNan(pos.z)) {
+					if (++warningCount <= kMaxWarnings)
+						XA_PRINT("   NAN position in face: %d\n", face);
+					ignore = true;
+					break;
+				}
+				if (meshDecl.vertexNormalData) {
+					const internal::Vector3& normal = mesh->normal(polygon[i]);
+					if (internal::isNan(normal.x) || internal::isNan(normal.y) || internal::isNan(normal.z)) {
+						if (++warningCount <= kMaxWarnings)
+							XA_PRINT("   NAN normal in face: %d\n", face);
+						ignore = true;
+						break;
+					}
+				}
+				if (meshDecl.vertexUvData) {
+					const internal::Vector2& uv = mesh->texcoord(polygon[i]);
+					if (internal::isNan(uv.x) || internal::isNan(uv.y)) {
+						if (++warningCount <= kMaxWarnings)
+							XA_PRINT("   NAN texture coordinate in face: %d\n", face);
+						ignore = true;
+						break;
+					}
+				}
+			}
+		}
+		// Triangulate if necessary.
+		triIndices.clear();
+		if (faceVertexCount == 3) {
+			triIndices.push_back(polygon[0]);
+			triIndices.push_back(polygon[1]);
+			triIndices.push_back(polygon[2]);
+		}
+		else {
+			triangulator.triangulatePolygon(mesh->positions(), internal::ConstArrayView<uint32_t>(polygon, faceVertexCount), triIndices);
+		}
+		// Check for zero area faces.
+		if (!ignore) {
+			for (uint32_t i = 0; i < triIndices.size(); i += 3) {
+				const internal::Vector3& a = mesh->position(triIndices[i + 0]);
+				const internal::Vector3& b = mesh->position(triIndices[i + 1]);
+				const internal::Vector3& c = mesh->position(triIndices[i + 2]);
+				const float area = internal::length(internal::cross(b - a, c - a)) * 0.5f;
+				if (area <= internal::kAreaEpsilon) {
+					ignore = true;
+					if (++warningCount <= kMaxWarnings)
+						XA_PRINT("   Zero area face: %d, area is %f\n", face, area);
+					break;
+				}
+			}
+		}
+		// User face ignore.
+		if (meshDecl.faceIgnoreData && meshDecl.faceIgnoreData[face])
+			ignore = true;
+		// User material.
+		uint32_t material = UINT32_MAX;
+		if (meshDecl.faceMaterialData)
+			material = meshDecl.faceMaterialData[face];
+		// Add the face(s).
+		for (uint32_t i = 0; i < triIndices.size(); i += 3) {
+			mesh->addFace(&triIndices[i], ignore, material);
+			if (meshPolygonMapping)
+				meshPolygonMapping->triangleToPolygonMap.push_back(face);
+		}
+		if (meshPolygonMapping) {
+			for (uint32_t i = 0; i < triIndices.size(); i++)
+				meshPolygonMapping->triangleToPolygonIndicesMap.push_back(triIndices[i]);
+		}
+	}
+	if (warningCount > kMaxWarnings)
+		XA_PRINT("   %u additional warnings truncated\n", warningCount - kMaxWarnings);
+	return AddMeshError::Success;
+}
+
+
+AddMeshError BuildMesh(const UvMeshDecl& uv_meshDecl, internal::Mesh* mesh, MeshPolygonMapping* meshPolygonMapping)
+{
+	xatlas::MeshDecl meshDecl;
+	meshDecl.vertexCount = uv_meshDecl.vertexCount;
+	meshDecl.vertexPositionData = uv_meshDecl.vertexPositionData;
+	meshDecl.vertexPositionStride = uv_meshDecl.vertexPositionStride;
+	//meshDecl.vertexNormalData = uv_meshDecl.vertexPositionStride;
+	//meshDecl.vertexNormalStride = sizeof(ModelVertex);
+	meshDecl.vertexUvData = uv_meshDecl.vertexUvData;
+	meshDecl.vertexUvStride = uv_meshDecl.vertexStride;
+	meshDecl.indexCount = uv_meshDecl.indexCount;
+	meshDecl.indexData = uv_meshDecl.indexData;
+	meshDecl.indexFormat = uv_meshDecl.indexFormat;
+	meshDecl.indexOffset = uv_meshDecl.indexOffset;
+	//meshDecl.faceIgnoreData = (const bool*)ignoreFaces.data();
+
+	return BuildMesh(meshDecl, mesh, meshPolygonMapping);
 }
 
 AddMeshError AddMesh(Atlas *atlas, const MeshDecl &meshDecl, uint32_t meshCountHint)
@@ -9065,139 +9255,13 @@ AddMeshError AddMesh(Atlas *atlas, const MeshDecl &meshDecl, uint32_t meshCountH
 	if (meshDecl.faceMaterialData)
 		meshFlags |= internal::MeshFlags::HasMaterials;
 	internal::Mesh *mesh = XA_NEW_ARGS(internal::MemTag::Mesh, internal::Mesh, meshDecl.epsilon, meshDecl.vertexCount, indexCount / 3, meshFlags, ctx->meshes.size());
-	for (uint32_t i = 0; i < meshDecl.vertexCount; i++) {
-		internal::Vector3 normal(0.0f);
-		internal::Vector2 texcoord(0.0f);
-		if (meshDecl.vertexNormalData)
-			normal = DecodeNormal(meshDecl, i);
-		if (meshDecl.vertexUvData)
-			texcoord = DecodeUv(meshDecl, i);
-		mesh->addVertex(DecodePosition(meshDecl, i), normal, texcoord);
-	}
 	MeshPolygonMapping *meshPolygonMapping = nullptr;
-	if (meshDecl.faceVertexCount) {
-		meshPolygonMapping = XA_NEW(internal::MemTag::Default, MeshPolygonMapping);
-		// Copy MeshDecl::faceVertexCount so it can be used later when building output meshes.
-		meshPolygonMapping->faceVertexCount.copyFrom(meshDecl.faceVertexCount, meshDecl.faceCount);
-		// There should be at least as many triangles as polygons.
-		meshPolygonMapping->triangleToPolygonMap.reserve(meshDecl.faceCount);
-		meshPolygonMapping->triangleToPolygonIndicesMap.reserve(meshDecl.indexCount);
+	AddMeshError res = BuildMesh(meshDecl, mesh, meshPolygonMapping);
+	if (res != AddMeshError::Success)
+	{
+		return res;
 	}
-	const uint32_t kMaxWarnings = 50;
-	uint32_t warningCount = 0;
-	internal::Array<uint32_t> triIndices;
-	internal::Triangulator triangulator;
-	for (uint32_t face = 0; face < faceCount; face++) {
-		// Decode face indices.
-		const uint32_t faceVertexCount = meshDecl.faceVertexCount ? (uint32_t)meshDecl.faceVertexCount[face] : 3;
-		uint32_t polygon[UINT8_MAX];
-		for (uint32_t i = 0; i < faceVertexCount; i++) {
-			if (hasIndices) {
-				polygon[i] = DecodeIndex(meshDecl.indexFormat, meshDecl.indexData, meshDecl.indexOffset, face * faceVertexCount + i);
-				// Check if any index is out of range.
-				if (polygon[i] >= meshDecl.vertexCount) {
-					mesh->~Mesh();
-					XA_FREE(mesh);
-					return AddMeshError::IndexOutOfRange;
-				}
-			} else {
-				polygon[i] = face * faceVertexCount + i;
-			}
-		}
-		// Ignore faces with degenerate or zero length edges.
-		bool ignore = false;
-		for (uint32_t i = 0; i < faceVertexCount; i++) {
-			const uint32_t index1 = polygon[i];
-			const uint32_t index2 = polygon[(i + 1) % 3];
-			if (index1 == index2) {
-				ignore = true;
-				if (++warningCount <= kMaxWarnings)
-					XA_PRINT("   Degenerate edge: index %d, index %d\n", index1, index2);
-				break;
-			}
-			const internal::Vector3 &pos1 = mesh->position(index1);
-			const internal::Vector3 &pos2 = mesh->position(index2);
-			if (internal::length(pos2 - pos1) <= 0.0f) {
-				ignore = true;
-				if (++warningCount <= kMaxWarnings)
-					XA_PRINT("   Zero length edge: index %d position (%g %g %g), index %d position (%g %g %g)\n", index1, pos1.x, pos1.y, pos1.z, index2, pos2.x, pos2.y, pos2.z);
-				break;
-			}
-		}
-		// Ignore faces with any nan vertex attributes.
-		if (!ignore) {
-			for (uint32_t i = 0; i < faceVertexCount; i++) {
-				const internal::Vector3 &pos = mesh->position(polygon[i]);
-				if (internal::isNan(pos.x) || internal::isNan(pos.y) || internal::isNan(pos.z)) {
-					if (++warningCount <= kMaxWarnings)
-						XA_PRINT("   NAN position in face: %d\n", face);
-					ignore = true;
-					break;
-				}
-				if (meshDecl.vertexNormalData) {
-					const internal::Vector3 &normal = mesh->normal(polygon[i]);
-					if (internal::isNan(normal.x) || internal::isNan(normal.y) || internal::isNan(normal.z)) {
-						if (++warningCount <= kMaxWarnings)
-							XA_PRINT("   NAN normal in face: %d\n", face);
-						ignore = true;
-						break;
-					}
-				}
-				if (meshDecl.vertexUvData) {
-					const internal::Vector2 &uv = mesh->texcoord(polygon[i]);
-					if (internal::isNan(uv.x) || internal::isNan(uv.y)) {
-						if (++warningCount <= kMaxWarnings)
-							XA_PRINT("   NAN texture coordinate in face: %d\n", face);
-						ignore = true;
-						break;
-					}
-				}
-			}
-		}
-		// Triangulate if necessary.
-		triIndices.clear();
-		if (faceVertexCount == 3) {
-			triIndices.push_back(polygon[0]);
-			triIndices.push_back(polygon[1]);
-			triIndices.push_back(polygon[2]);
-		} else {
-			triangulator.triangulatePolygon(mesh->positions(), internal::ConstArrayView<uint32_t>(polygon, faceVertexCount), triIndices);
-		}
-		// Check for zero area faces.
-		if (!ignore) {
-			for (uint32_t i = 0; i < triIndices.size(); i += 3) {
-				const internal::Vector3 &a = mesh->position(triIndices[i + 0]);
-				const internal::Vector3 &b = mesh->position(triIndices[i + 1]);
-				const internal::Vector3 &c = mesh->position(triIndices[i + 2]);
-				const float area = internal::length(internal::cross(b - a, c - a)) * 0.5f;
-				if (area <= internal::kAreaEpsilon) {
-					ignore = true;
-					if (++warningCount <= kMaxWarnings)
-						XA_PRINT("   Zero area face: %d, area is %f\n", face, area);
-					break;
-				}
-			}
-		}
-		// User face ignore.
-		if (meshDecl.faceIgnoreData && meshDecl.faceIgnoreData[face])
-			ignore = true;
-		// User material.
-		uint32_t material = UINT32_MAX;
-		if (meshDecl.faceMaterialData)
-			material = meshDecl.faceMaterialData[face];
-		// Add the face(s).
-		for (uint32_t i = 0; i < triIndices.size(); i += 3) {
-			mesh->addFace(&triIndices[i], ignore, material);
-			if (meshPolygonMapping)
-				meshPolygonMapping->triangleToPolygonMap.push_back(face);
-		}
-		if (meshPolygonMapping) {
-			for (uint32_t i = 0; i < triIndices.size(); i++)
-				meshPolygonMapping->triangleToPolygonIndicesMap.push_back(triIndices[i]);
-		}
-	}
-	if (warningCount > kMaxWarnings)
-		XA_PRINT("   %u additional warnings truncated\n", warningCount - kMaxWarnings);
+
 	XA_PROFILE_END(addMeshCopyData)
 	ctx->meshes.push_back(mesh);
 	ctx->meshPolygonMappings.push_back(meshPolygonMapping);
@@ -9801,6 +9865,37 @@ void PackCharts(Atlas *atlas, PackOptions packOptions)
 				}
 			}
 		}
+#if XA_DEBUG_EXPORT_OBJ_UNIFILEMESH
+
+		uint32_t s_unifiedMeshCurrentVertex = 0;
+		ctx->meshes[0]->writeObjFile("debug_mesh_final_unifiedMesh1_a.obj");
+		for (uint32_t i = 0; i < atlas->meshCount; i++) {
+			for (uint32_t cg = 0; cg < ctx->paramAtlas.chartGroupCount(i); cg++) {
+				const internal::param::ChartGroup* chartGroup = ctx->paramAtlas.chartGroupAt(i, cg);
+				for (uint32_t c = 0; c < chartGroup->chartCount(); c++) {
+					const internal::param::Chart* chart = chartGroup->chartAt(c);
+					const internal::Mesh* unifiedMesh = chart->unifiedMesh();
+					const uint32_t faceCount = unifiedMesh->faceCount();
+					static std::mutex s_mutex;
+					{
+						std::lock_guard<std::mutex> lock(s_mutex);
+						FILE* file;
+						XA_FOPEN(file, "debug_mesh_final_unifiedMesh1_b.obj", s_unifiedMeshCurrentVertex == 0 ? "w" : "a");
+						if (file) {
+							unifiedMesh->writeObjVertices(file);
+							fprintf(file, "s off\n");
+							for (uint32_t j = 0; j < unifiedMesh->faceCount(); j++) {
+								unifiedMesh->writeObjFace(file, j, s_unifiedMeshCurrentVertex);
+							}
+							s_unifiedMeshCurrentVertex += unifiedMesh->vertexCount();
+							fclose(file);
+						}
+					}
+
+				}
+			}
+		}
+#endif
 	} else {
 		uint32_t chartIndex = 0;
 		for (uint32_t m = 0; m < ctx->uvMeshInstances.size(); m++) {
@@ -9856,6 +9951,89 @@ void PackCharts(Atlas *atlas, PackOptions packOptions)
 				}
 			}
 		}
+#if XA_DEBUG_EXPORT_OBJ_UNIFILEMESH
+
+		for (uint32_t m = 0; m < ctx->uvMeshInstances.size(); m++) {
+			//auto www = ctx->meshes[0];
+			const internal::UvMeshInstance* mesh_ins = ctx->uvMeshInstances[m];
+			for (uint32_t c = 0; c < mesh_ins->mesh->charts.size(); c++) {
+				const internal::pack::Chart* chart = packAtlas.getChart(c);
+			}
+			UvMeshDecl meshDecl = mesh_ins->mesh->decl;
+			const bool hasIndices = meshDecl.indexCount > 0;
+			const uint32_t indexCount = hasIndices ? meshDecl.indexCount : meshDecl.vertexCount;
+			uint32_t meshFlags = internal::MeshFlags::HasIgnoredFaces;
+
+			internal::Mesh* mesh = XA_NEW_ARGS(internal::MemTag::Mesh, internal::Mesh, meshDecl.epsilon, meshDecl.vertexCount, indexCount / 3, meshFlags, 0);
+			//MeshPolygonMapping* meshPolygonMapping;
+			MeshPolygonMapping* meshPolygonMapping = nullptr;
+			BuildMesh(meshDecl, mesh, meshPolygonMapping);
+
+			for (uint32_t v = 0; v < mesh_ins->texcoords.size(); v++) {
+				mesh->fixUV(v, mesh_ins->texcoords[v]);
+				//vertex.xref = v;
+				XA_PRINT(" Fix UV mesh %u:  vddddices, %u \n", m, v);
+			}
+			static std::mutex s_mutex;
+			{
+				std::lock_guard<std::mutex> lock(s_mutex);
+				mesh->writeObjFile("debug_mesh_final_unifiedMesh2_a.obj");
+			}
+			internal::Mesh* sourceMesh = mesh;
+			sourceMesh->createColocals();
+			uint32_t s_unifiedMeshCurrentVertex = 0;
+			for (uint32_t i = 0; i < atlas->meshCount; i++) {
+				const xatlas::Mesh& outputMesh = atlas->meshes[i];
+				for (uint32_t j = 0; j < outputMesh.chartCount; j++) {
+					const xatlas::Chart& chart = outputMesh.chartArray[j];
+					const uint32_t approxVertexCount = internal::min(chart.faceCount * 3, sourceMesh->vertexCount());
+					internal::Mesh* unifiedMesh = XA_NEW_ARGS(internal::MemTag::Mesh, internal::Mesh, sourceMesh->epsilon(), approxVertexCount, chart.faceCount);
+					internal::HashMap<uint32_t, internal::PassthroughHash<uint32_t>> sourceVertexToUnifiedVertexMap(internal::MemTag::Mesh, approxVertexCount), sourceVertexToChartVertexMap(internal::MemTag::Mesh, approxVertexCount);
+
+					for (uint32_t k = 0; k < chart.faceCount; k++) {
+						uint32_t unifiedIndices[3];
+						for (int l = 0; l < 3; l++)
+						{
+							uint32_t face_vtx_in_char = chart.faceArray[k] * 3 + l;
+							uint32_t ori_vtx = outputMesh.indexArray[face_vtx_in_char];
+							uint32_t ori_vtx2 = sourceMesh->vertexAt(face_vtx_in_char);
+							uint32_t sourceUnifiedVertex = sourceMesh->firstColocalVertex(face_vtx_in_char);
+							printf(" unifiedMesh k %u:  %u   %u  %u  %u  \n", k, face_vtx_in_char, ori_vtx, ori_vtx2, sourceUnifiedVertex);
+							
+							uint32_t unifiedVertex = sourceVertexToUnifiedVertexMap.get(sourceUnifiedVertex);
+							if (unifiedVertex == UINT32_MAX) {
+								unifiedVertex = sourceVertexToUnifiedVertexMap.add(sourceUnifiedVertex);
+								unifiedMesh->addVertex(sourceMesh->position(sourceUnifiedVertex), internal::Vector3(0.0f), sourceMesh->texcoord(sourceUnifiedVertex));
+							}
+							
+							//unifiedIndices[l] = sourceVertexToUnifiedVertexMap.get(sourceUnifiedVertex);
+							unifiedIndices[l] = unifiedVertex;
+						}
+						unifiedMesh->addFace(unifiedIndices);
+					}
+					
+
+					static std::mutex s_mutex;
+					{
+						std::lock_guard<std::mutex> lock(s_mutex);
+						FILE* file;
+						XA_FOPEN(file, "debug_mesh_final_unifiedMesh2_b.obj", s_unifiedMeshCurrentVertex == 0 ? "w" : "a");
+						if (file) {
+							unifiedMesh->writeObjVertices(file);
+							fprintf(file, "s off\n");
+							for (uint32_t j = 0; j < unifiedMesh->faceCount(); j++) {
+								unifiedMesh->writeObjFace(file, j, s_unifiedMeshCurrentVertex);
+							}
+							s_unifiedMeshCurrentVertex += unifiedMesh->vertexCount();
+							fclose(file);
+						}
+					}
+
+				}
+			}
+
+		}
+#endif
 	}
 	if (ctx->progressFunc && progress != 100)
 		ctx->progressFunc(ProgressCategory::BuildOutputMeshes, 100, ctx->progressUserData);

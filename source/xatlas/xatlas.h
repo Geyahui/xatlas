@@ -155,6 +155,8 @@ void AddMeshJoin(Atlas *atlas);
 
 struct UvMeshDecl
 {
+	const void* vertexPositionData = nullptr;
+	uint32_t vertexPositionStride = 0;
 	const void *vertexUvData = nullptr;
 	const void *indexData = nullptr; // optional
 	const uint32_t *faceMaterialData = nullptr; // Optional. Overlapping UVs should be assigned a different material. Must be indexCount / 3 in length.
@@ -163,6 +165,7 @@ struct UvMeshDecl
 	uint32_t indexCount = 0;
 	int32_t indexOffset = 0; // optional. Add this offset to all indices.
 	IndexFormat indexFormat = IndexFormat::UInt16;
+	float epsilon = 1.192092896e-07F;
 };
 
 AddMeshError AddUvMesh(Atlas *atlas, const UvMeshDecl &decl);
